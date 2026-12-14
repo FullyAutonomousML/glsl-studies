@@ -1,105 +1,113 @@
-# GLSL Procedural Shader Optimization Prompt & Learnings
+# Procedural shader direction and GPU optimization
 
-Use this guide when writing or optimizing procedural GLSL ES 3.00 / WebGL2 raymarched SDF and fibre shaders in this repository. Every rule below comes from measured A/B benchmarks and visual/diagnostic QA across all 39 active studies on Apple M4 (ANGLE Metal).
+Use this guide with [AGENTS.md](AGENTS.md) for the repository contracts and [the study tools](tools/README.md) for assembly and tests. The film examples below describe production choices. The timings in the optimization sections are historical measurements on particular shaders and hardware.
 
----
+## Start with a testable brief
 
-## 1. Non-Negotiable Constraints
+Copy this into a task and fill in the brackets.
 
-1. **Preserve interfaces & defaults**: Never change public struct layouts (`*Spec`, result structs), default constructors (`*Spec()`), function signatures, supported parameter ranges, sampling budgets, shadows, or fibre passes.
-2. **Preserve raymarch stability**: Candidate shaders must match baseline raymarch diagnostics (`nonFiniteDist`, `exhaustedNear`, `exhaustedHole`, `overshoot`, `nonFiniteShade`) across hero, grazing, close-up, zero/off, and high-stress views.
-3. **Keep only measured wins**: Every modified file must demonstrate a repeatable, uncontended speedup over baseline. Revert any change that is neutral, noisy, or slower—even if it looks cleaner or does fewer operations on paper.
+> Work on [study ID, file or shot] for [standalone WebGL2, hosted module, showcase or custom player]. Preserve [controls, public API, reference frame, sampling and timing]. The viewer should see [event] because [physical cause]. At [time and camera angle], the current result breaks the illusion through [specific defect].
+>
+> Capture the reference, isolate the cause with a diagnostic view, change one thing and render the same view again. Check the adjacent frames and the worst angle. For an optimization, time equivalent work on [device and backend] at [drawing-buffer size]. Return the comparison, the remaining defect and the cost or saving. Label anything unmeasured.
 
----
+Choose the goal before editing. A realism pass can deliberately change the image. Identify what must stay recognizable and compare at matching times. A speed-only pass keeps the projection, materials, exposure, shadow quality, sample counts, fibre passes and supported inputs fixed. Measure mixed changes separately.
 
-## 2. Proven High-Impact Optimizations
+## Direct the shot before adding detail
 
-### A. Eliminate Large Local Arrays (Register Spill Prevention)
-- **Biggest lever on GPU compilers** (`sculpt/lib/15_fracture.glsl`: **2.01× speedup**, 2093 → 1043 ms).
-- Local arrays like `vec3 S[81]` / `float A[81]` spill out of registers into slow scratch/stack memory, dwarfing ALU cost.
-- **Pattern**: Keep only the top-`K` winning candidates (e.g. top 3 per level) in small scalar/vec variables during the initial scan, and recompute neighbor sites on the fly (`fracture_siteAt`) in subsequent passes. Recomputing cheap hashes in registers beats reading spilled memory.
+1. **Stage the event.** Choose a real scale, gravity direction, light source and a point of interest. Draw a flat silhouette over depth. At preview size the subject, support and direction of travel should already read. Make frame zero usable. Reserve a dark opening for an explicit creative choice.
+2. **Choose a lens and camera path.** Move the camera for a change of perspective. Change focal length for framing. Track a point on the subject, check the projected extremes of limbs, tails, spray and shadows across the shutter, and leave room in the direction of motion. Look for accidental tangencies at the edges. Focus a macro shot on the surface that carries the action.
+3. **Make contact measurable.** Decide which points are planted and over which interval. Evaluate them against the deformed support at the same time sample. Measure relative drift, clearance and penetration in scene units and in projected pixels. Inspect the last loaded frame, release, rebound and settling. A moving shadow cannot hide a sliding foot.
+4. **Choose where detail lives.** Keep pigment, scars, veins and scales in rest coordinates or stable surface charts. Put footprints and debris in the receiving surface's coordinates. Use world space for lighting and atmospheric flow. Recompute the deformed tangent frame before lighting. Reuse the deformation in depth, shadow and reflection passes.
+5. **Filter by footprint.** Use geometry for silhouette and overlap, normals for resolved relief, and roughness or average coverage for unresolved variation. Fade narrow bands continuously using [projected error](showcases/camera/fn-175-projectedErrorPx.glsl) or derivatives of continuous coordinates before `fract`, cell selection or divergent branches. Do not make tiny features disappear in unison. Inspect a slow pan for crawling detail.
 
-### B. Exact Conservative Lower-Bound Pruning
-- Before evaluating expensive geometry (cubic Bezier Newton solvers, 5×5 / 5×5×5 Voronoi outer shells, multi-primitive relief, nested branches), compute a **mathematically exact lower bound** and skip when it cannot beat the current best distance (plus any smooth-min radius `k`).
-- **Proven applications**:
-  - `00_common.glsl` (`voronoi2` / `voronoi3`): Evaluate the 3×3 / 3×3×3 inner shell first to tighten `me`, then prune the 5×5 / 5×5×5 outer shell with exact AABB distance against `rmr + 2. * me` (`04_mudcrack`: **1.23×**).
-  - `17_coiling.glsl`: Compute the convex-hull AABB lower bound (`bezLB`) of the cubic Bezier tail control points `P0..P3` and skip the 6-sample + 4-Newton-step solver whenever `bezLB >= d + c.kf && bezLB >= best` (**1.06×–1.37×**).
-  - `15_fracture.glsl`: Early-exit the 27-neighbor wall loop once `w >= cutBound`, and skip conchoidal relief work when `pl + maxAdd <= w`.
-  - `13_coral.glsl`: Prune child/bud branches with squared-distance bounding spheres and prune corallite cups with azimuthal lower bounds (`ay - 1.3 * rcMax >= c.d`).
-  - `03_crater.glsl`, `11_claystrips.glsl`, `14_trimfacet.glsl`, `20_wrinkle.glsl`: Tighter bounding-volume skips before full primitive evaluation (**1.10×–1.24×**).
+### Six production examples
 
-### C. Split Distance-Only Queries from Shading/Attribute Paths
-- Raymarching calls the SDF tens to hundreds of times per pixel, but only the final hit needs tangents, IDs, UV derivatives, or gap-SDF masks.
-- **Pattern**:
-  - Provide a distance-only helper (e.g. `coralFork_locateDS` / `coralFork_branchDistDS` in `13_coral.glsl`) that defers `atan`, tangent frames, and shading attributes to the single winning branch or `mode == 1` shading call.
-  - Add a boolean/mode flag (e.g. `featherVane_splitEx(..., needGap)` in `01_feather.glsl`) so forward/inverse `psi` queries skip gap-SDF derivative math (**1.17×** faster on the 1.5 s `01_feather` fibre pass).
+These are techniques to adapt. Keep numbered standalone studies self-contained. Extra cameras, mesh passes, feedback and compute kernels require a suitable host.
 
-### D. Cache `p`-Invariant Setup Across Raymarch Steps
-- When an SDF computes a `p`-independent anchor, stack height, or spline endpoint inside the main entry point (`17_coiling.glsl` tail anchor `PE, TE, qE`), every raymarch step, normal tap, and shadow sample recomputes it identically.
-- **Pattern**: Use a tiny fragment-global cache keyed on compact `vec4` hashes of the `p`-invariant parameters. On cache hit, reuse the precomputed values directly.
+| Film | Implementation lesson | Test that exposes a shortcut |
+| --- | --- | --- |
+| After Rain | Evaluate feet and near shadows on the same curved fern. Give each wing its own camber and trailing response. Refract the nearby scene through the entry and exit surfaces of a drop. | Scrub the last downstroke and first free frame. Check clearance, the fern's recoil and the inverted background as the drop neck narrows. |
+| Crosswind | Integrate a unit tangent along the body. Hold the supporting span against the sand while the rest advances. Use the same deformation for pressure, displaced rims and old tracks. | Freeze the camera. Follow a planted scale against a sand grain and verify that an abandoned track stays put. |
+| New Earth | Carry cooling crust in material coordinates. Share the impact position and time across spray, waves, steam and reflected light. Reuse a density and lighting field for the main view and a smaller reflection pass. | Step through the first impact. Steam must follow contact. Check the foreground wave against both the hot stream and its reflection. |
+| Winter Mail | Derive wheel rotation from signed travel divided by rolling radius. Solve rod endpoints from crank positions and fixed length. Place real interior depth behind the reflecting glass. | Plot axle travel and rod length across a revolution. At grazing angles, verify that interior lamps and reflected trees move differently. |
+| Umbra | Seat fragments on the rendered triangles. Give each ejected particle an age, initial velocity and acceleration. Integrate its projected path over the shutter. Filter narrow ring gaps by angular footprint. | Follow a bright speck for several frames. Check the terrain shadow and the light through the gap against the same sun direction. |
+| First Song | Share wave height and slope across the surface, reflected light and caustics. Bend the body while retaining skin coordinates. Model the wet cornea, recessed iris and moving eyelid separately. | In a camera sweep, the highlight should travel while the pigment stays attached. The water should still read with fine noise disabled. |
 
-### E. Tightening Search Order & Early-Exit Convergence
-- **Center-first neighbor order**: In lattice/ring loops (`13_coral.glsl`), visit `0` before `-1, +1` so the best distance tightens immediately and subsequent iterations prune more aggressively.
-- **Newton early exit**: Break iterative solvers once `abs(r) < 1e-6` (`01_feather.glsl` `featherVane_invert` / `featherBarbAt`).
-- **Guard zero-amplitude branches**: Skip `sin`/`cos`/`pow` blocks when amplitude is zero (`wander > 0.` in `01_feather.glsl`, `t < 0.` start puddle in `17_coiling.glsl`).
+An eye needs the right anatomy. A moth's facets and a vertebrate's wet optical surface respond differently. A pupil painted on a glossy sphere loses parallax. For water, start with [directional waves and derivatives](showcases/water/fn-205-waterWaveD.glsl), [Fresnel reflection](showcases/water/fn-206-fresnelDielectric.glsl) and attenuation over the refracted path. Add short waves only where the view resolves them. Check the horizon and a backlit crest. Add a submerged view if the shot crosses the surface. Avoid a uniform screen-space grain pattern on the surface.
 
-### F. Safe Algebraic Simplifications
-- Reuse `i = floor(p)` as `f = p - i` instead of calling `fract(p)` (`00_common.glsl` `vnoise`, `noised`, `voronoi2`, `voronoi3`).
-- In Voronoi exact border distance, replace `dot(.5 * (mr + r), normalize(dr))` with `.5 * (dot(r, r) - md) * inversesqrt(dr2)` (reusing `md = dot(mr, mr)` and `dr2 = dot(dr, dr)`).
-- Replace `length(v) > thr` with squared distance `dot(v, v) > thr * thr` **only when guarded by `thr > 0.`** (see Pitfall E).
+### Time, exposure and continuity
 
----
+- Use seconds and deterministic sample times. For a three-second loop, drive periodic terms with integer harmonics of `TAU * fract(uTime / 3.0)`. Wrap particle ages, positions, lighting and camera motion consistently. A wrapped clock alone leaves a seam in a translating field. Inspect both value and velocity across the boundary.
+- In a film, derive each sample from frame index, frame rate and shutter interval. Clamp sampling to the current shot at a cut. Apply the same time to pose, lens, shadows and secondary effects. Where a thin feature moves several pixels, increase temporal samples within the same shutter interval or integrate its swept coverage analytically. Compare consecutive frames for separated dots or double edges.
+- Accumulate radiance and lens samples in scene-linear light. Resolve once, then apply the chosen exposure, tone curve and output transfer once. Check the host's framebuffer conversion to avoid double encoding. Compare before and after bloom. Keep the subject legible in neutral light.
+- For offline delivery, render by frame index. Key cached shots on all source dependencies, settings, seeds and frame ranges. A matching frame count cannot detect an old shader. Decode the exported file, verify timestamps, shot joins, color tags and audio sync, then inspect the most difficult frames at delivery size.
 
-## 3. Pitfalls & Anti-Patterns (Learned from Reverts & Bugs)
+## Optimize the expensive work
 
-1. **Do not micro-optimize already-fast or fibre-shading math blindly**:
-   - Rewriting `00_fibre.glsl` Gaussian/TT `exp`/`pow` expressions caused both a ~200 ms regression on `10_weave` and visual drift (PSNR ~38–50 dB).
-   - Speculative ALU tweaks on `06_scales`, `07_knurl`, `08_panels`, `10_weave`, `08_ferrofluid`, and `20_gills` produced 0% or negative hero speedups and were reverted.
-2. **Never break runner-up distance tracking**:
-   - In multi-cell SDFs (`15_fracture.glsl`), `second`/`third` distances are needed for bevels, gaps, and Lipschitz continuity. Folding runner-up bounds into the primary `cutBound` early exit caused severe artifacts (`maxDiff = 219`) until runner-up tracking was kept intact.
-3. **Keep loop indices monotonic outside branches**:
-   - Never place `m++` inside a conditional `if` or skip `m++` on `continue` when `m` identifies a neighbor cell; index drift silently mismatches `m != owner`.
-4. **Initialize skipped-branch outputs to geometrically valid defaults**:
-   - When an AABB lower bound skips a branch (`17_coiling.glsl` Bezier tail), initialize all outputs used downstream (`Bq = P3`, `ub = 1.`, `tanT = vec3(0, 1, 0)`) so fallback geometry (like a connected vertical strand) remains exact.
-5. **Sign trap in squared-distance culling**:
-   - `length(v) > thr` is **not** equivalent to `dot(v, v) > thr * thr` when `thr <= 0.` (squaring flips the sign and culls valid geometry). Always write `if (thr > 0. && dot(v, v) > thr * thr) continue;`.
-6. **Guard `smin` skip thresholds with the exact blend radius**:
-   - Only bypass `smin(a, b, k)` when `b >= a + k` (never tighter than `k`), or smooth fillets will develop a hard crease.
+First isolate the limiting pass. Compare the same scene with one costly path disabled for diagnosis, then restore it. A test at half width and height shades a quarter as many pixels. A small timing change points toward fixed cost, geometry, submission or synchronization. Follow up with pass timings before changing code.
 
----
+### Distance fields and candidate searches
 
-## 4. Verification & Benchmarking Workflow
+- **Bound before solving.** Intersect a ray with the active interval, visit the center cell first and order nearby candidates to tighten the current best distance. A lower bound must include maximum displacement, radius, motion and blend support. For a compact polynomial `smin(a,b,k)` with `k > 0`, skip `b` when its lower bound is at least `a + k`. Other blends need their own proof.
+- **Keep every winner the result needs.** A bevel may depend on second and third neighbors. Keep their bounds separate from a primary wall cutoff. Preserve owner IDs through every `continue`. In [fracture](sculpt/lib/15_fracture.glsl), pruning runners-up with the wall bound once produced a maximum channel error of 219. Its bounded candidate search replaced large local arrays with a few winners and recomputed cheap sites. Inspect compiler statistics where available and measure runtime on your target.
+- **Exploit conservative structure.** In [common Voronoi code](sculpt/lib/00_common.glsl), visit the inner 3 × 3 neighborhood first (3³ in 3D). Reject an outer cell of the 5 × 5 or 5³ search only if its jitter-expanded box cannot beat `rmr + 2.0 * me`, where `rmr` is nearest-site distance and `me` is the current border distance. In [coiling](materials/lib/17_coiling.glsl), the convex hull of the Bézier controls bounds the tail. Expand by strand radius. Skip the solver only when both the blend and nearest-feature tests permit it. Initialize all connected geometry outputs, including end position, parameter and tangent, even on a skip.
+- **Separate distance and shading.** March, shadow and normal taps usually need distance alone. Delay IDs, tangent frames, UV derivatives and fine masks until a hit wins. See [coral](materials/lib/13_coral.glsl) and [feather](materials/lib/01_feather.glsl). Retain any field that changes displacement or coverage. Recheck zero amplitudes and solver residuals before an early exit.
+- **Hoist invariants at their true lifetime.** Compute anchors that do not depend on the sample point once per ray or fragment. Include every relevant parameter in a cache key. A mutable GLSL global is private to an invocation. Cross-pixel or cross-frame reuse needs explicit host storage. Avoid lossy hash keys for geometry.
+- **Protect signs and domains.** For a positive threshold, compare squared lengths to avoid a square root. If the threshold can be negative, handle that case explicitly. In exact Voronoi border math, `0.5 * (dot(r,r) - dot(mr,mr)) * inversesqrt(dot(dr,dr))` is valid for `dr = r - mr` with distinct sites. Guard coincident sites. Reuse a computed floor for the fractional part only if measurement supports the rewrite.
 
-1. **Isolated A/B harness**: Overlay baseline (`git` HEAD) and candidate `lib/` trees separately onto the same renderer harness. Never modify harness files in the repo.
-2. **Uncontended GPU measurements**: Run only one GPU benchmark process at a time. Concurrent WebGL2 runs invalidate timings.
-3. **Warm-up + repeated medians**: Run at least 1 warm-up pass and 3 timed repetitions at full hero resolution (`1200×900`, `1× SS`), recording draw time and fibre pass time separately.
-4. **Bundle compile + link check**: Verify the concatenated bundle compiles standalone and links with every scene shader.
-5. **Multi-view & stress parity QA**: For every modified study, compare baseline vs candidate across hero, grazing, close-up, `zero_*` (off), and `high_*` (stress) cases:
-   - **Diagnostics**: `nonFiniteDist`, `exhaustedNear`, `exhaustedHole`, `overshoot`, `nonFiniteShade` must match baseline exactly.
-   - **Numeric parity**: Aim for bit-exact (`maxDiff = 0`, PSNR 99.99 dB) or sub-pixel rounding only (`pctGt3 <= 0.004%`, PSNR ≥ 65–70 dB).
-   - **Visual sign-off**: Inspect side-by-side renders for any case with `maxDiff > 10` before keeping the optimization.
+### Earlier optimization results
 
----
+The original M4 / ANGLE Metal measurements below predate the film work. Treat each result as evidence for that specific test. Keep a rejected variant out of production even if its source looks simpler.
 
-## 5. Standalone Volumetric, VFX & WebGL2 / SwiftShader Learnings
+| Study | Change | Recorded result |
+| --- | --- | --- |
+| `sculpt/15` | Replace 81-element candidate arrays with bounded winners and recompute cheap sites. | 2093 → 1043 ms |
+| `sculpt/04` | Prune outer Voronoi cells with the border bound. | 1.23× faster |
+| `materials/17` | Use a control-point box before six samples and four Newton steps. | 1.06×–1.37× faster |
+| `materials/01` | Let `featherVane_splitEx` skip gap derivatives in queries that do not use them. | 1.17× faster fibre pass |
+| [Weave](sculpt/lib/10_weave.glsl) | Rewrite Gaussian and TT terms in `00_fibre.glsl`. | Reverted after a roughly 200 ms slowdown and 38–50 dB PSNR |
 
-Lessons gathered across 147+ standalone PBR material and real-time VFX studies (`deformation` 04–10, `skin`, `ceramics`, `food`, `granular`, `thermal`, `metals`, `foams`, `electronics`, `fungi_marine`, `urban`, `vfx_palette`, `vfx_stylized`, `vfx_realistic`, and `vfx_animated`) validated with `glslangValidator -S frag` and headless WebGL2 (SwiftShader).
+### Marching, volumes and numerical stability
 
-### G. Volumetric Raymarching Performance & Visual Crispness
-1. **Intersect analytical bounds first**: Compute the ray entry/exit interval `[tNear, tFar]` against a tight bounding sphere, box, or cone (`raySphere` / `rayBox`) and clamp `tFar = min(tFar, tSolidHit)` against any solid SDF hit so volumes never march empty space or bleed over foreground geometry.
-2. **Early transmittance exit**: Terminate Beer–Lambert volumetric loops as soon as `transmittance < 0.02`. Typical real-time budgets are 48–64 steps with smooth bounding-edge density fade so volume boundaries never show hard straight clip lines.
-3. **Avoid coarse screen-space dithering**: High-amplitude checkerboard/IGN dithering with large `dt` creates visible halftone stipple on flame edges, smoke rims, and macro close-ups. Prefer tight perspective-scaled zero-jitter midpoint marching (`dt = base + scale * t`) or subtle sub-step jitter (`< 0.35 * dt`).
-4. **Adaptive local stepping for thin features**: Tighten `dt` only inside thin energy ribbons, shock shells, or lightning arcs instead of raising global step counts.
+- An SDF step needs a conservative distance in ray units. Account for nonuniform transforms and deformation. If a valid Lipschitz bound `L` is available, use `d / L` outside. A guessed multiplier cannot guarantee safety. Test overshoot at silhouettes, grazing angles and thin gaps. Keep any minimum step below half the hit tolerance as a starting guard. Refine with bisection only inside a valid sign bracket. Treat an inside start and a tangent hit separately.
+- Use unit-sign tetrahedral normal weights with the epsilon applied only to sample offsets. Handle a near-zero gradient before normalization. Guard zero-length rays, near-parallel intersections, total internal reflection and denominators. In GLSL ES, `pow(x, y)` is undefined for negative `x`, even for `y = 2.0`. Use `x*x` for a square. Avoid reversed `smoothstep` edges. See [GLSL ES 3.00](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf).
+- On displaced fields, test soft shadows for zebra bands. A previous-height reconstruction can fail there. Compare against a simple `min(visibility, k*h/t)` march with positive `t` and a scene-scaled normal offset. Carry the winning material ID or use a scale-aware tolerance for ground ties.
+- Clip volume integration to `[max(tNear,0), min(tFar,tSolid)]` along the same normalized ray. Skip empty intervals. For locally constant extinction use `Tstep = exp(-sigmaT * ds)`. Weight the local source function by `T * (1 - Tstep)`, then update `T *= Tstep`. Integrate independent emission with its correct zero-extinction limit. Check bright sources behind smoke before accepting a cutoff such as `T < 0.02`.
+- Start with midpoint samples. A 48–64 step budget is a trial for bounded VFX. Tighten intervals locally around thin shells and avoid visible checkerboard jitter. Bound particle searches by the full radius plus shutter travel. A fixed neighbor ring can miss a moving particle just beyond a cell wall.
 
-### H. Critical GLSL ES 3.00 / WebGL2 Pitfalls
-1. **`pow(negative, 2.0)` produces `NaN`**: In GLSL ES 3.00, `pow(x, y)` is undefined when `x < 0`—even for `y = 2.0`—producing pitch-black `NaN` rings on SwiftShader/WebGL2. Always write `float d = expr; d * d;` for squares, and `pow(max(x, 1e-6), y)` for arbitrary exponents.
-2. **Tetrahedral SDF normals (`eps^2` underflow)**: Use unit-sign weights `const vec2 k = vec2(1.0, -1.0);` in `normalize(k.xyy * map(p + k.xyy * e) + ...)`—never multiply by `e` a second time.
-3. **`minStep > hitThreshold` contour slicing**: Clamping `stepLen = clamp(d * scale, minStep, maxStep)` with `minStep` larger than the surface hit epsilon slices curved SDFs into discrete concentric depth rings. Keep `minStep < 0.5 * hitThreshold`, use a conservative step factor (`0.30–0.55`) on displaced/non-Lipschitz SDFs, and run a 4–5 step binary bisection between `tPrev` and `t` whenever `d < 0.0`.
-4. **Soft-shadow zebra banding**: Avoid the triangulated `ph` soft-shadow formula on scaled or non-unit SDFs (causes alternating zebra bands). Use `res = min(res, k * h / t)` over the hero-only SDF with normal bias `p + N * 0.014`, `tMin = 0.025`, and `t += max(h, 0.015)`.
-5. **Robust ground/bench classification**: Identify floor hits with a small epsilon margin (`bool isFloor = (p.y <= dHero + 0.001);`) instead of exact distance equality.
-6. **Particle & polar grid cell clipping**: Keep procedural sparks/stardust strictly inside cell margins or evaluate 2×2 / 3×3 neighbor cells so glowing particles never clip flat against grid boundaries.
-7. **Seamless loop animation**: Drive looping animated VFX from `float phase = fract(uTime / 3.0);` using integer harmonic multiples of `TAU * phase` (`sin(n * TAU * phase)`) so periodic captures loop seamlessly without jump cuts.
-8. **Exposure, dark-floor & grayscale calibration**:
-   - Keep dark VFX stages atmospheric (`lumMin >= 4`, `%black < 2%`, `%clip < 1%`) with subtle ambient/bounce floor fill and ACES filmic tonemapping.
-   - In `uLightMode == 1` (neutral grayscale), mute emissive bloom/plasma gain and enforce strict `R == G == B` so silhouette, SDF geometry, and volumetric self-shadowing remain legible.
-   - In `uCamMode == 1` (macro close-up), place the camera *outside* dense additive flame/fog volumes so macro panels stay sharp rather than washing out to solid white.
+## WebGL2 and GPU execution
+
+Keep [the gallery renderer](tools/renderer.js) as the portable baseline. These host techniques apply when a player or multi-pass renderer is part of the task.
+
+| Bottleneck or risk | Change to try | Verification |
+| --- | --- | --- |
+| Startup hitch | Compile only selected programs. For a batch, submit compile and link work together. If available, poll [parallel compile completion](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) on later frames and collect logs on failure. | On completion check `LINK_STATUS`. Record cold startup separately. Keep the last good picture during loading. |
+| Too many draw calls | Reuse vertex arrays, uniform locations, grids and persistent buffers. Instance repeated geometry. Cull static cells against the camera and separately against the light frustum. | A caster outside the camera can still shadow the subject. Compare a frame with culling disabled. |
+| Fill rate or bandwidth | Keep silhouettes, depth and critical refraction at output resolution. Try lower resolution for smooth scattering, reflections or bloom, with depth-aware reconstruction. Probe each target format and framebuffer on creation or resize. | Compare high-contrast edges in motion. A single 3840 × 2160 RGBA16F target costs about 63.3 MiB before depth, mipmaps or extra copies. |
+| GPU queue grows | Use a bounded number of frames in flight. [The gallery](tools/gallery.js) polls a fence before another animation draw. Pause hidden work and use elapsed time or the audio clock. Lower live resolution in measured steps with hysteresis. | Track frame-time percentiles and missed frames. Keep the offline export fixed. |
+| Stalls during playback | Keep intermediate data on the GPU. Avoid per-frame `finish`, blocking readback and repeated state queries. For capture, rotate pixel-pack buffers, fence transfers and retrieve completed data later. | Measure readback and encode separately. See [WebGL best practices](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices). |
+
+### Choose which work to share
+
+Classify each pass by what invalidates its result. In a host, keep immutable geometry and mipmapped atlases across frames. Reuse slowly changing fields within an exposure only after comparing against a reference that updates them at every shutter sample. Recompute silhouette and contact when the pose changes. Three production decisions illustrate the trade.
+
+- **After Rain** renders the distant grove once per frame. The nearby moth, fern and depth still resolve at full output size per sample.
+- **New Earth** keeps the visible steam integration at UHD. Its reflection uses 1600 × 900 color and depth with 800 × 450 steam. The shared density field avoids redoing the lighting calculation at every ray step.
+- **First Song** uses a quarter-width, quarter-height water-column pass in the native master. That is one sixteenth as many rays before reconstruction. The [WebGL2 renderer](https://github.com/gokayfem/first-song/blob/9cfac63a5af35364a38879f169bdafe03973b1ce/render.js) samples time once per frame. The [player](https://github.com/gokayfem/first-song/blob/9cfac63a5af35364a38879f169bdafe03973b1ce/player.js#L54-L79) scales resolution against the playback clock. Compare the two at the same time and camera before trading away another pass.
+
+### Passes, state and optional acceleration
+
+- Draw opaque depth and color before dependent transmission, volume and post passes. Set viewport, depth, blending and bindings per pass. Use separate read/write targets for feedback. Sample linear depth or reconstruct it using the matching projection. Clear or rebuild history after cuts, seeks, resizes or context loss.
+- For temporal reuse, reproject using previous transforms including deformation and jitter. Reject out-of-bounds UVs, [depth changes](showcases/temporal/fn-289-temporalDepthValid.glsl), mismatched surface IDs and disocclusions. Reflections may need a [virtual hit](showcases/temporal/fn-286-temporalVirtualReflectionHit.glsl). Limit accepted history to a local color range. Test a moving foreground edge against a bright background for trails.
+- In WebGL2 check [float color support](https://developer.mozilla.org/en-US/docs/Web/API/EXT_color_buffer_float) and framebuffer completeness. Filtering and blending have separate requirements. Preserve RGBA32F where numerical fixtures or data passes require it. An RGBA8 fallback can show a picture but masks non-finite or out-of-range values. Report unavailable tests honestly.
+- When a separate host is requested, consider WebGPU compute or native Metal for shared 3D fields, mesh generation, culling and tiled work. Require a measurable benefit after transfers. For [WebGPU](https://www.w3.org/TR/webgpu/), check the secure context, adapter, device limits and required features, handle device loss and retain the WebGL2 path. Compare shader math across coordinate conventions, depth ranges, transfer curves and precision. A custom WebGL2 host can implement a grid update with fragment draws into alternating textures. Budget that bandwidth before porting a compute kernel. No compute runtime is required by a numbered fragment.
+
+## Prove the result
+
+1. Freeze the baseline revision, seed, uniforms, camera, resolution, sample pattern and pass order. Warm both programs. Run one GPU benchmark at a time. Alternate A/B and B/A for at least three pairs, more for short or noisy draws. Report median, spread, device, backend and exactly what the timer includes. Keep a performance patch only if the benefit repeats above the noise floor.
+2. With [WebGL2 timer queries](https://registry.khronos.org/webgl/extensions/EXT_disjoint_timer_query_webgl2/), wrap GPU work in `TIME_ELAPSED_EXT`. Poll `QUERY_RESULT_AVAILABLE` later, discard affected samples on `GPU_DISJOINT_EXT` and convert nanoseconds to milliseconds. Otherwise label a synchronized draw plus one-pixel readback as wall time. CPU time around a queued draw cannot establish GPU execution time. Compare like with like.
+3. At 1200 × 900, compare hero, grazing, macro, zero/off and stress views. Include shadow, fibre and receiver costs. If instrumented, compare `nonFiniteDist`, `exhaustedNear`, `exhaustedHole`, `overshoot` and `nonFiniteShade`. Those counters require a diagnostic harness. Check finite floating-point results before quantization.
+4. For speed-only changes, aim for exact output. Historical review targets for rounding differences were at most 0.004% of pixels with any RGB error above 3 codes and PSNR ≥ 65 dB on 8-bit images. Inspect every difference above 10 codes and any coherent edge or flicker. Identical images have infinite PSNR. Reject regressions even when the average looks good.
+5. For a realism pass, compare matched stills, short consecutive strips and normal-speed playback. Hold the camera still to distinguish shading flicker from motion. Inspect contact, shadow travel and highlights after compression. Recheck the original failure at full size. Report the visual change and cost independently.
+
+For historical context, [the measured examples](tools/README.md#measurements) include improved shading and framing. They are useful starting points for investigation. They cannot establish a speedup for another shader, a different GPU or an unmeasured port.

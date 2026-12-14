@@ -1,83 +1,74 @@
-# AGENTS.md — Repository Guide for AI Agents
+# Working in glsl-studies
 
-This repository (`glsl-studies`) contains **standalone and modular procedural graphics studies** in **GLSL ES 3.00 / WebGL2**, each paired with a rendered preview image and documented attributions. Follow these rules whenever authoring, optimizing, auditing, or documenting shaders in this repo.
+Read [prompt.md](prompt.md) before writing or optimizing a shader. It covers camera and material choices, safe distance bounds, GPU scheduling and how to measure a change. Start with the relevant collection README, the shader header and one adjacent study. Keep the existing study ID, public controls, defaults and attribution.
 
----
+## Identify the deliverable
 
-## 1. Repository Layout
+| Target | Source and runtime | How to check it |
+| --- | --- | --- |
+| Numbered standalone study | `<collection>/lib/NN_name.glsl` begins with `#version 300 es`. It is the complete 4∶3 WebGL2 fragment. | Export with `tools/studies.py source`. Check the playable file and the gallery. |
+| Hosted study | In `sculpt`, `materials`, `volumes` and `interfaces`, a module in `lib/` can have a complete counterpart with the same basename in `animated/`. | Check both the module assembly and the playable edition. A library edit can leave the animated copy stale. |
+| [Shader Skills showcase](README.md#shader-skills-showcases) | `showcases/<group>/*.glsl` uses its own 16∶9 host and `i*` uniforms. Read the file for channels and pass order. | Compile and draw it separately. The numbered catalog checker does not traverse `showcases/`. |
+| Custom player or offline film | Only when the task calls for a host. Keep host-specific code, generated buffers and encoding outside the standalone study. | Exercise the real player or decode the export. Identify which backend actually ran. |
 
-- **Standalone shader collections**: `<collection>/lib/NN_descriptive_name.glsl`
-  - Matching 4:3 hero preview JPGs live at `previews/<collection>/NN_descriptive_name.jpg` with the **exact same filename stem**.
-  - Includes `mechanical`, `construction`, `textiles`, `wear`, `liquids`, `ice`, `plants`, `animal`, `minerals`, `print`, `optics`, `deformation`, `skin`, `ceramics`, `food`, `granular`, `thermal`, `metals`, `foams`, `electronics`, `fungi_marine`, `urban`, `vfx_palette`, `vfx_stylized`, `vfx_realistic`, and `vfx_animated` (plus `fur`, `fibres`, `leaves`, `terrain`).
-- **Function-module collections**: `sculpt/`, `materials/`, `volumes/`, `interfaces/`
-  - Keep the complete playable edition in `<collection>/animated/` with the same filename as its module.
-  - Composed from `00_common.glsl` (and `00_fibre.glsl` where applicable) plus numbered modules. **Never break** public `*Spec` structs, default constructors, or function signatures in these collections.
-- **Documentation & Governance**:
-  - `README.md` — Master collection table, total study count, usage instructions, and links to three-column galleries in each collection README and its numbered gallery pages.
-  - `credit.md` — Per-shader provenance, physical/mathematical methods, look references, local helpers, and first-commit links.
-  - `THIRD_PARTY_NOTICES.md` — Upstream license notices for adapted snippets (Hoskins hash, Narkowicz/Hill ACES, Quilez SDF/smin/Voronoi/normals, Appleby MurmurHash3, Jimenez IGN) and non-bundled visual reference disclosures.
-  - `prompt.md` — Measured GPU optimization patterns and GLSL ES 3.00 / WebGL2 / SwiftShader pitfalls. **Read `prompt.md` before writing or optimizing any shader.**
+Use [the assembler](tools/studies.py) for dependencies such as `00_common.glsl`, `00_fibre.glsl`, facet noise and the interface receiver. Preserve public `*Spec` and result structs, constructors, signatures and parameter ranges. A successful compile with a stub entry point still needs a host that calls the functions.
 
----
+## Authoring rules
 
-## 2. Standalone Shader Contract
+For a new numbered standalone study, generate all imagery procedurally. Keep it runnable as a single fragment without downloads, external textures, meshes, cubemaps, history or a required second pass. Use the following declarations for a new study. Include `uOpen` for an alternate state or cutaway.
 
-Every new standalone fragment shader MUST adhere to:
+```glsl
+#version 300 es
+precision highp float;
+precision highp int;
+uniform vec2 uResolution;
+uniform float uTime;
+uniform int uLightMode;
+uniform int uCamMode;
+uniform float uOpen; // Optional, 0 for normal and 1 for alternate
+out vec4 fragColor;
+```
 
-1. **Header & Precision**:
-   - `#version 300 es`
-   - `precision highp float;` and `precision highp int;`
-   - 100% standalone procedural GLSL — **zero external textures, meshes, cubemaps, or binary assets**.
-2. **Standard Uniforms**:
-   ```glsl
-   uniform vec2 uResolution;
-   uniform float uTime;      // elapsed seconds (hero render sampled at t = 1.2)
-   uniform float uOpen;      // 0.0 / 1.0 alternate state or cutaway where applicable
-   uniform int uLightMode;   // 0 = Hero, 1 = Neutral Grayscale, 2 = Grazing, 3 = Backlit
-   uniform int uCamMode;     // 0 = Hero framing, 1 = ~2.5x Macro close-up
-   ```
-   - Shaders must render a complete, balanced frame even when only `uResolution` is set (defaulting uniforms to `0`).
-   - **`uLightMode == 1` (Neutral Grayscale)**: Must output strictly neutral grayscale (`R == G == B`) with emissive fire/plasma/glow muted so underlying SDF geometry, volumetric self-shadowing, and silhouette read clearly.
-   - **`uCamMode == 1` (Macro Close-Up)**: Must frame the richest micro-detail cleanly from outside dense additive volumes (never inside whiteout fog).
-3. **Visual & Physical Quality Bar**:
-   - Follow all safety and performance rules in `prompt.md` (especially: never call `pow(negative, 2.0)`, use unit-sign tetrahedral SDF normals, keep `minStep < 0.5 * hitThreshold`, clamp volumetric `tFar` to solid hits, terminate transmittance `< 0.02`, avoid `ph` soft-shadow zebra banding, prevent grid-cell particle clipping).
-   - **Exposure & Contrast**: Keep dark stages atmospheric with subtle floor/ambient bounce (`lumMin >= 4`, `%black < 2%`, `%clip < 1%`) using ACES filmic tonemapping.
-   - **VFX Discipline**: Pure VFX and stage architecture only — **no human/character silhouettes**. Avoid stiff geometric tubes, flat wire rings, blurry unmodulated fog blobs, or clipart accents; use multi-octave curled/domain-warped turbulence, Beer–Lambert self-shadowing, and seamless 3.0-second loops (`phase = fract(uTime / 3.0)` with integer harmonics of `TAU * phase`).
+- Use drawing-buffer pixels for `uResolution` and seconds for `uTime`. Compose a complete first frame at zero with only resolution set. Keep the 1.2 s hero framing clear at thumbnail size.
+- Light modes are 0 hero, 1 neutral, 2 grazing and 3 backlit. In neutral mode, suppress glare and emission, retain depth cues and write the same scalar to all three color channels. Camera 0 is hero. Camera 1 moves in roughly 2.5× on a meaningful feature while staying clear of opaque fog and geometry.
+- Read active uniforms and their types on existing programs. Use [the published defaults](tools/studies.py) for fur and fibres. Set `uLoop` to one where present for the three-second gallery loop. Keep continuous playback available where the shader provides it. Reset optional controls between test cases.
+- In `vfx_*`, keep the effect and its environment as the subject. Exclude human and character silhouettes. Check that shape, self-shadow and breakup remain legible with glow disabled. Use subtle bounce and the collection’s filmic tone curve to preserve dark detail.
+- For showcases set `iResolution = vec3(width, height, 1)` per pass, `iTime` in seconds and `iFrame` from zero. For [jump flood](showcases/sdf2d/fn-121-jfaStep2D.glsl), run [Buffer A](showcases/sdf2d/fn-121-jfaStep2D-buffer-a.glsl) at 256 × 256 with nearest RGBA32F. Read the previous target on `iChannel0`, write the other, then bind the fresh result to the image pass. Frame 0 seeds the field, frames 1–7 propagate it and the image shader takes the unit step. Replay from zero after a reset.
 
----
+## Review changes before delivery
 
-## 3. Mandatory Validation & QA Workflow
+1. **Set the baseline.** For a visual revision, name the visible defect and choose a frame and an adjacent sequence that expose it. For an optimization, hold the image, resolution, samples, inputs and timing protocol fixed. Report any intentional quality trade separately.
+2. **Check the structure.** Inspect silhouettes and depth without grade or bloom. Check contacts against the actual displaced surface, attach markings to undeformed coordinates and use the same pose for visible and shadow geometry. Verify the hardest moment in motion, including the fastest tip, the instant of contact or a reflection passing an edge.
+3. **Run the relevant checks.** From a complete checkout, use the commands below. [Tool setup and coverage](tools/README.md) describe dependencies and backend differences. For documentation-only changes, verify commands, paths and links. For renderer changes, check the gallery controls, resizing, pause/resume and export as well.
+4. **Inspect the result.** For every changed numbered study, inspect the 1200 × 900 hero JPEG, a six-view sheet and the motion at playback speed. For a collection, inspect the full contact sheet. Fix clipped silhouettes, seams, sliding detail, flickering highlights, flattened fog or crushed shadows, then rerender the failing views.
+5. **Report evidence.** Give the files changed, tests actually run, renderer, resolution, worst remaining limitation and any untested path. Only claim a speedup when paired measurements beat run-to-run variation. Keep existing numerical tolerances across backends.
 
-Never consider a shader finished until it passes all three gates:
+### Commands and coverage
 
-For automated coverage, see [the repository checker](tools/README.md). Use the full-resolution review below for changed studies.
+```sh
+scratch=$(mktemp -d)
+python3 tools/studies.py gallery
+python3 tools/studies.py source volumes/23 > "$scratch/fog.frag"
+glslangValidator -S frag "$scratch/fog.frag"
+python3 tools/studies.py source sculpt/13 --library > "$scratch/chisel.glsl"
+python3 tools/studies.py check
+python3 tools/studies.py check --webgl
+python3 tools/studies.py check --render-all
+```
 
-1. **Static Compilation**:
-   - `glslangValidator -S frag <path/to/shader.glsl>` must exit `0` with zero errors.
-2. **Multi-Mode WebGL2 Rendering & Numeric Checks**:
-   - Render in headless WebGL2 across all 6 modes (`Hero t=1.2`, `Macro C=1`, `Grazing L=2`, `Backlit L=3`, `Grayscale L=1`, `Anim t=2.2`) and verify:
-     - Zero runtime/link errors and zero `NaN` pixels.
-     - `%black < 2%`, `%clip < 1%`, healthy luminance range.
-     - Strict `R == G == B` in `uLightMode == 1`.
-     - For animated/VFX studies, export and verify a 12-frame 3.0s looping animation with visible motion.
-3. **Visual Inspection**:
-   - Visually inspect rendered hero JPGs and 6-panel QA sheets (and contact sheets for full collections) before committing. Reject and revise any study with banding, stipple dithering, clipped framing, washed-out macros, or flat plastic shading.
+The last three commands are cumulative. Choose the deepest applicable check. `check` validates the numbered catalog and compiles stages. `--webgl` adds the numerical fixtures and ten selected multi-mode studies. `--render-all` adds a 128 × 96 smoke frame for the remaining numbered studies. Use it for changes shared across collections. `--webgl` and `--render-all` require Playwright and Chrome locally. Keep the geometry tolerance at `2e-6` if a software backend disagrees. Log the renderer and reproduce on the supported Chrome or CI setup.
 
----
+For a showcase, compile the relevant fragment with a command such as `glslangValidator -S frag showcases/camera/fn-173-thinLensRay.glsl` and exercise the required inputs in a WebGL2 host.
 
-## 4. Checklist for Adding Studies or Collections
+Full-resolution review of an edited shader is separate from the smoke test.
 
-1. **Keep existing IDs stable**: Never renumber or rename existing shaders or previews.
-2. **Stage only clean repo artifacts**:
-   - Commit `<collection>/lib/NN_name.glsl` and `previews/<collection>/NN_name.jpg` (`1200×900`).
-   - **Never commit** scratch QA scripts, 6-panel contact sheets, temporary GIFs, or external look-development moodboard images (e.g., Seedream reference PNGs) into the repository.
-3. **Update `README.md`**:
-   - Increment the total study count on line 3.
-   - Update the collection row in the summary table and add the 288 × 216 WebP from the readme-previews-v1 release to the root gallery. Keep the 640 × 480 WebP in the collection gallery.
-   - Add a three-column gallery entry to the collection README or a linked gallery page. Keep each page to nine studies or fewer. Link the animated release asset and complete fragment. Keep a matching JPEG for offline use.
-4. **Update `credit.md` and `THIRD_PARTY_NOTICES.md`**:
-   - Audit every new shader's source code for adapted snippets (Hoskins hash, Narkowicz/Hill ACES, Quilez SDF primitives / `smin` / Voronoi / `normalsSDF`, Jimenez IGN, Appleby MurmurHash3) and list them accurately per file in `credit.md`.
-   - Disclose any non-bundled external look-development tools or references in both `credit.md` and `THIRD_PARTY_NOTICES.md`.
-5. **Git hygiene**:
-   - Always run `git pull --rebase origin main` before pushing to `origin/main`.
-   - Wait for explicit user visual approval before pushing new shader collections.
+- Capture hero at 1.2 s, macro, grazing, backlit, neutral and the hero again at 2.2 s. Exercise zero, open and parameter extremes where supported. Include fibre, receiver and shadow passes when affected.
+- Check compile/link logs, runtime errors and finite RGBA in a float target before display conversion. Match [the strict checks](tools/webgl.py) for neutral output and exposure. Fewer than 2% of pixels should have Rec. 709 weighted RGB below `4/255` and fewer than 1% should have any RGB channel ≥ `0.999`. Check neutrality before lossy encoding.
+- Inspect 12 evenly spaced loop frames in `[0, 3)` and consecutive frames across the seam. Check 0 against 3 s separately and confirm real motion at 1.5 s. A film follows its own shot timing.
+
+## Adding and publishing studies
+
+- Preserve IDs and filenames. Add the numbered source, any matching playable edition and `previews/<collection>/NN_name.jpg` at 1200 × 900. Keep scratch scripts, review sheets, reference images, temporary videos and generated gallery files out of the commit.
+- Update [README.md](README.md) totals, collection table and gallery. Match the collection title and runnable shader link. Use the 288 × 216 `readme-previews-v1` WebP in the root and the 640 × 480 `animated-previews-v1` WebP in the collection, both named `<collection>-NN.webp`. Keep three columns and at most nine studies per page. Link each additional gallery page from the collection README.
+- Record provenance, mathematical methods, look references, adapted helpers and first-commit links in [credit.md](credit.md). Check [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for applicable licenses. Disclose external look-development references and tools in both files. Retain attribution on showcase adaptations.
+- Review the staged diff and run `git diff --cached --check`. Before pushing to `origin/main`, run `git pull --rebase origin main` and recheck any affected work. Wait for explicit user visual approval before pushing new shader collections.
