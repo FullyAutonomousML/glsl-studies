@@ -1,6 +1,6 @@
 # Working in glsl-studies
 
-Read [prompt.md](prompt.md) before writing or optimizing a shader. It covers camera and material choices, safe distance bounds, GPU scheduling and how to measure a change. Start with the relevant collection README, the shader header and one adjacent study. Keep the existing study ID, public controls, defaults and attribution.
+Start with the relevant collection README, the shader header and one adjacent study. Keep the existing study ID, public controls, defaults and attribution.
 
 ## Identify the deliverable
 
